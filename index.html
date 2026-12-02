@@ -1660,7 +1660,9 @@
         status: "สำเร็จ",
         createdAt: nowFormatted()
       });
-      saveState(); renderApp();
+      saveState();
+      if (cloudOnline && typeof syncAdminUserPatch === "function") syncAdminUserPatch(u.id, { balance: u.balance });
+      renderApp();
       showToast(`อนุมัติยอด ฿${t.amount.toLocaleString()} ให้ ${t.username} แล้ว!`);
     }
 
@@ -1964,7 +1966,10 @@
         <div class="space-y-6">
           <div class="bg-amber-50 border border-amber-200 rounded-xl px-4 py-2.5 text-xs text-amber-800 flex items-center gap-2">
             <i data-lucide="clock" class="w-4 h-4 shrink-0"></i>
-            <span>ระบบหลังร้านพร้อมใช้งาน — ข้อมูลทั้งหมดบันทึกอัตโนมัติในเบราว์เซอร์ของคุณ</span>
+            <span>${cloudOnline
+              ? "🟢 เชื่อมต่อฐานข้อมูลกลาง Supabase สำเร็จ (ข้อมูลซิงค์ตรงกันทุกเบราว์เซอร์และทุกเครื่อง)"
+              : "🟡 โหมดออฟไลน์ / Preview (หากขึ้น Netlify แล้วไม่ขึ้นสีเขียว ให้ตรวจสอบ SUPABASE_URL และ SUPABASE_SERVICE_ROLE_KEY ใน Environment Variables)"
+            }</span>
           </div>
 
           <h1 class="text-xl sm:text-2xl font-bold text-gray-900 flex items-center gap-2"><i data-lucide="gauge" class="w-6 h-6"></i> แดชบอร์ด</h1>
@@ -3880,6 +3885,19 @@
             }
           }
         }
+      } catch {}
+    }
+
+
+    async function syncAdminUserPatch(targetId, updates) {
+      const jwt = localStorage.getItem("gamehub_jwt");
+      if (!jwt) return;
+      try {
+        await fetch("/.netlify/functions/store-sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}` },
+          body: JSON.stringify({ action: "update_user", targetId, updates })
+        });
       } catch {}
     }
 

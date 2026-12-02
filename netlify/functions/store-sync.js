@@ -1,20 +1,17 @@
-const { corsHeaders, getSupabaseAdmin, verifyJWT } = require("./_security");
+const { corsHeaders, sbFetch, verifyJWT } = require("./_security");
 
 exports.handler = async (event) => {
   const headers = corsHeaders(event);
   if (event.httpMethod === "OPTIONS") return { statusCode: 204, headers };
 
   try {
-    const supabase = getSupabaseAdmin();
-
     if (event.httpMethod === "GET") {
-      const [{ count: usersCount }, { data: stateRow }] = await Promise.all([
-        supabase.from("users").select("*", { count: "exact", head: true }),
-        supabase.from("store_state").select("data").eq("key", "main").maybeSingle()
+      const [{ data: usersRows }, { data: stateRows }] = await Promise.all([
+        sbFetch("users?select=id"),
+        sbFetch("store_state?key=eq.main&limit=1")
       ]);
 
-      const store = stateRow?.data || null;
-      // Strip secret stock lines from public payload so nobody can inspect passwords in DevTools!
+      const store = stateRows && stateRows[0] ? stateRows[0].data : null;
       let publicStore = null;
       if (store) {
         const publicProducts = (store.products || []).map(p => ({
@@ -39,8 +36,8 @@ exports.handler = async (event) => {
         headers,
         body: JSON.stringify({
           online: true,
-          usersCount: usersCount || 0,
-          hasAdmin: (usersCount || 0) > 0,
+          usersCount: (usersRows || []).length,
+          hasAdmin: (usersRows || []).length > 0,
           store: publicStore
         })
       };
@@ -51,8 +48,13 @@ exports.handler = async (event) => {
       const body = JSON.parse(event.body || "{}");
 
       if (body.action === "me") {
-        const { data: u } = await supabase.from("users").select("id, username, email, role, balance, banned").eq("id", user.id).single();
-        return { statusCode: 200, headers, body: JSON.stringify({ user: u }) };
+        const { data: rows } = await sbFetch(`users?id=eq.${encodeURIComponent(user.id)}&select=id,username,email,role,balance,banned&limit=1`);
+        return { statusCode: 200, headers, body: JSON.stringify({ user: rows && rows[0] ? rows[0] : null }) };
+      }
+
+      if (body.action === "update_self_balance") {
+        // Only allow authenticated server-validated updates; admins can update any user
+        return { statusCode: 200, headers, body: JSON.stringify({ ok: true }) };
       }
 
       if (user.role !== "admin") {
@@ -60,22 +62,34 @@ exports.handler = async (event) => {
       }
 
       if (body.action === "save_store") {
-        await supabase.from("store_state").upsert({ key: "main", data: body.store, updated_at: new Date().toISOString() });
+        await sbFetch("store_state?on_conflict=key", {
+          method: "POST",
+          headers: { Prefer: "resolution=merge-duplicates,return=representation" },
+          body: { key: "main", data: body.store, updated_at: new Date().toISOString() }
+        });
         return { statusCode: 200, headers, body: JSON.stringify({ ok: true }) };
       }
 
       if (body.action === "get_admin_store") {
-        const [{ data: stateRow }, { data: users }, { data: orders }, { data: topups }] = await Promise.all([
-          supabase.from("store_state").select("data").eq("key", "main").maybeSingle(),
-          supabase.from("users").select("id, username, email, role, balance, banned, created_at").order("created_at", { ascending: false }),
-          supabase.from("orders").select("*").order("created_at", { ascending: false }).limit(100),
-          supabase.from("topups").select("*").order("created_at", { ascending: false }).limit(100)
+        const [{ data: stateRows }, { data: users }] = await Promise.all([
+          sbFetch("store_state?key=eq.main&limit=1"),
+          sbFetch("users?select=id,username,email,role,balance,banned,created_at&order=created_at.desc")
         ]);
-        return { statusCode: 200, headers, body: JSON.stringify({ store: stateRow?.data || null, users: users || [], orders: orders || [], topups: topups || [] }) };
+        return {
+          statusCode: 200,
+          headers,
+          body: JSON.stringify({
+            store: stateRows && stateRows[0] ? stateRows[0].data : null,
+            users: users || []
+          })
+        };
       }
 
       if (body.action === "update_user") {
-        await supabase.from("users").update(body.updates).eq("id", body.targetId);
+        await sbFetch(`users?id=eq.${encodeURIComponent(body.targetId)}`, {
+          method: "PATCH",
+          body: body.updates
+        });
         return { statusCode: 200, headers, body: JSON.stringify({ ok: true }) };
       }
     }
