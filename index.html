@@ -409,6 +409,7 @@
     function saveState() {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        if (typeof pushAdminStoreToCloud === "function") pushAdminStoreToCloud();
       } catch (e) {
         // Trim heavy slipImage thumbnails if quota is tight and retry
         try {
@@ -711,7 +712,7 @@
     // ==============================
     function renderHome() {
       const s = state.settings;
-      const totalUsers = state.users.length;
+      const totalUsers = cloudOnline ? Math.max(cloudUsersCount, state.users.length) : state.users.length;
       const totalCats = state.categories.length;
       const totalStock = getTotalStock();
       const totalSold = getTotalSold();
@@ -3241,10 +3242,33 @@
       }
     }
 
-    function handleLogin(e) {
+    async function handleLogin(e) {
       e.preventDefault();
       const u = document.getElementById("login-user").value.trim();
       const p = document.getElementById("login-pass").value;
+
+      // Try real Supabase Auth on Netlify first
+      const serverRes = await syncAuthWithServer("login", { username: u, password: p });
+      if (serverRes && serverRes.token && serverRes.user) {
+        try { localStorage.setItem("gamehub_jwt", serverRes.token); } catch {}
+        let existing = state.users.find(x => x.username === serverRes.user.username);
+        if (!existing) {
+          existing = { id: serverRes.user.id, username: serverRes.user.username, email: serverRes.user.email, role: serverRes.user.role, balance: Number(serverRes.user.balance || 0), createdAt: todayISO(), banned: false };
+          state.users.push(existing);
+        } else {
+          existing.role = serverRes.user.role;
+          existing.balance = Number(serverRes.user.balance || 0);
+        }
+        state.currentUserId = existing.id;
+        saveState(); closeModal(); renderApp();
+        showToast(`ยินดีต้อนรับ ${existing.username}!`);
+        return;
+      } else if (serverRes && serverRes.error) {
+        showToast(serverRes.error, "error");
+        return;
+      }
+
+      // Local fallback (Canvas / Offline)
       if (!state.loginAttempts) state.loginAttempts = {};
       if (!state.securityLogs) state.securityLogs = [];
       const rec = state.loginAttempts[u] || { count: 0, lockedUntil: 0 };
@@ -3269,23 +3293,35 @@
         return;
       }
       if (found.banned) {
-        state.securityLogs.unshift({ level: "WARN", event: "BANNED_LOGIN_BLOCKED", detail: `บัญชีถูกระงับ ${u} พยายามเข้าสู่ระบบ`, at: nowFormatted() });
-        saveState();
         showToast("บัญชีนี้ถูกระงับการใช้งาน", "error");
         return;
       }
       delete state.loginAttempts[u];
       state.currentUserId = found.id;
-      syncAuthWithServer("login", { username: u, password: p }).then(res => { if (res && res.token) { try { localStorage.setItem("gamehub_jwt", res.token); } catch {} } });
-      state.securityLogs.unshift({ level: "INFO", event: "LOGIN_SUCCESS", detail: `${found.username} (${found.role}) เข้าสู่ระบบ`, at: nowFormatted() });
       saveState(); closeModal(); renderApp(); showToast(`ยินดีต้อนรับ ${found.username}!`);
     }
 
-    function handleRegister(e) {
+    async function handleRegister(e) {
       e.preventDefault();
       const u = document.getElementById("reg-user").value.trim();
       const em = document.getElementById("reg-email").value.trim();
       const p = document.getElementById("reg-pass").value;
+
+      // Try real Supabase registration on Netlify first
+      const serverRes = await syncAuthWithServer("register", { username: u, email: em, password: p });
+      if (serverRes && serverRes.token && serverRes.user) {
+        try { localStorage.setItem("gamehub_jwt", serverRes.token); } catch {}
+        const syncedUser = { id: serverRes.user.id, username: serverRes.user.username, email: serverRes.user.email, role: serverRes.user.role, balance: Number(serverRes.user.balance || 0), createdAt: todayISO(), banned: false };
+        if (!state.users.some(x => x.username === syncedUser.username)) state.users.push(syncedUser);
+        state.currentUserId = syncedUser.id;
+        saveState(); closeModal(); renderApp();
+        showToast(syncedUser.role === "admin" ? "สร้างบัญชีเจ้าของร้าน (Admin) บนฐานข้อมูลกลางสำเร็จ!" : "สมัครสมาชิกสำเร็จ!");
+        return;
+      } else if (serverRes && serverRes.error) {
+        showToast(serverRes.error, "error");
+        return;
+      }
+
       if (state.users.some(x => x.username === u)) { showToast("ชื่อผู้ใช้นี้มีอยู่แล้ว", "error"); return; }
       const isFirstAdmin = !state.users.some(x => x.role === "admin");
       const newUser = {
@@ -3299,7 +3335,6 @@
         banned: false
       };
       state.users.push(newUser);
-      syncAuthWithServer("register", { username: u, email: em, password: p, role: newUser.role }).then(res => { if (res && res.token) { try { localStorage.setItem("gamehub_jwt", res.token); } catch {} } });
       state.currentUserId = newUser.id;
       saveState(); closeModal(); renderApp();
       showToast(isFirstAdmin ? "สร้างบัญชีเจ้าของร้าน (Admin) สำเร็จ!" : "สมัครสมาชิกสำเร็จ!");
@@ -3736,7 +3771,7 @@
       saveState(); closeModal(); renderApp(); showToast("เพิ่มภาพสไลด์แล้ว!");
     }
 
-    // Wire auth to Supabase /.netlify/functions/auth when hosted on Netlify!
+    // Wire auth & boot sync to Supabase /.netlify/functions/* when hosted on Netlify!
     async function syncAuthWithServer(action, payload) {
       if (!location.protocol.startsWith("http")) return null;
       try {
@@ -3745,13 +3780,112 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action, ...payload })
         });
-        if (r.ok) return await r.json();
+        const data = await r.json();
+        if (r.status === 500 || r.status === 404) return null;
+        return data;
       } catch {}
       return null;
     }
 
+    let cloudOnline = false;
+    let cloudUsersCount = 0;
+
+    async function pushAdminStoreToCloud() {
+      if (!cloudOnline) return;
+      const u = getCurrentUser();
+      const jwt = localStorage.getItem("gamehub_jwt");
+      if (!u || u.role !== "admin" || !jwt) return;
+      try {
+        await fetch("/.netlify/functions/store-sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}` },
+          body: JSON.stringify({
+            action: "save_store",
+            store: {
+              settings: state.settings,
+              categories: state.categories,
+              products: state.products,
+              coupons: state.coupons,
+              carousels: state.carousels,
+              shortcuts: state.shortcuts,
+              reviews: state.reviews,
+              gachaRewards: state.gachaRewards,
+              soldCount: getTotalSold()
+            }
+          })
+        });
+      } catch {}
+    }
+
+    async function bootCloudSync() {
+      if (!location.protocol.startsWith("http")) return;
+      try {
+        // 1. Always fetch the single shared store from Supabase first
+        const pubRes = await fetch("/.netlify/functions/store-sync");
+        if (pubRes.ok) {
+          const pub = await pubRes.json();
+          if (pub.online) {
+            cloudOnline = true;
+            cloudUsersCount = pub.usersCount || 0;
+            if (pub.store) {
+              state.settings = { ...state.settings, ...pub.store.settings };
+              state.categories = pub.store.categories || state.categories;
+              state.products = pub.store.products || state.products;
+              state.carousels = pub.store.carousels || state.carousels;
+              state.shortcuts = pub.store.shortcuts || state.shortcuts;
+              state.reviews = pub.store.reviews || state.reviews;
+              state.gachaRewards = pub.store.gachaRewards || state.gachaRewards;
+            }
+            renderApp();
+          }
+        }
+
+        // 2. Restore logged-in session from Supabase JWT
+        const jwt = localStorage.getItem("gamehub_jwt");
+        if (jwt) {
+          const r = await fetch("/.netlify/functions/store-sync", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}` },
+            body: JSON.stringify({ action: "me" })
+          });
+          if (r.ok) {
+            const data = await r.json();
+            if (data.user) {
+              let existing = state.users.find(x => x.username === data.user.username);
+              if (!existing) {
+                existing = { id: data.user.id, username: data.user.username, email: data.user.email, role: data.user.role, balance: Number(data.user.balance || 0), createdAt: todayISO(), banned: data.user.banned };
+                state.users.push(existing);
+              } else {
+                existing.balance = Number(data.user.balance || 0);
+                existing.role = data.user.role;
+              }
+              state.currentUserId = existing.id;
+
+              // If Admin, load full unmasked products/stock & all users from Supabase!
+              if (existing.role === "admin") {
+                const admRes = await fetch("/.netlify/functions/store-sync", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}` },
+                  body: JSON.stringify({ action: "get_admin_store" })
+                });
+                if (admRes.ok) {
+                  const adm = await admRes.json();
+                  if (adm.users && adm.users.length) state.users = adm.users.map(u => ({ ...u, balance: Number(u.balance || 0), createdAt: (u.created_at || "").slice(0,10) }));
+                  if (adm.store && adm.store.products) state.products = adm.store.products;
+                  if (adm.store && adm.store.coupons) state.coupons = adm.store.coupons;
+                }
+              }
+              saveState();
+              renderApp();
+            }
+          }
+        }
+      } catch {}
+    }
+
     // Boot
     renderApp();
+    bootCloudSync();
   </script>
 </body>
 </html>

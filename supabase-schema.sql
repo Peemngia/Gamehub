@@ -146,3 +146,11 @@ BEGIN
   RETURN jsonb_build_object('orderCode', v_order_code, 'items', to_jsonb(v_items), 'newBalance', v_balance - p_total);
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- ตารางเก็บข้อมูลร้านค้ากลาง (เปิดจากเบราว์เซอร์ไหน/เครื่องไหนก็ข้อมูลเดียวกัน 100%)
+CREATE TABLE IF NOT EXISTS store_state (
+  key TEXT PRIMARY KEY,
+  data JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE store_state ENABLE ROW LEVEL SECURITY;
