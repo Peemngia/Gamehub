@@ -1,4 +1,4 @@
-const { getClientIp, checkRateLimit, corsHeaders, getSupabaseAdmin, verifyJWT, logSecurityEvent } = require("./_security");
+const { getClientIp, checkRateLimit, corsHeaders, sbFetch, verifyJWT, logSecurityEvent } = require("./_security");
 
 exports.handler = async (event) => {
   const headers = corsHeaders(event);
@@ -12,12 +12,10 @@ exports.handler = async (event) => {
 
   try {
     const user = verifyJWT(event);
-    const supabase = getSupabaseAdmin();
     const { qrPayload, imageBase64 } = JSON.parse(event.body || "{}");
     if (!qrPayload && !imageBase64) {
       return { statusCode: 400, headers, body: JSON.stringify({ error: "กรุณาแนบสลิปหรือ QR Payload" }) };
     }
-
     if (!process.env.SLIPOK_API_URL || !process.env.SLIPOK_API_KEY) {
       return { statusCode: 503, headers, body: JSON.stringify({ error: "ยังไม่ได้ตั้งค่า SLIPOK_API_URL / SLIPOK_API_KEY ใน Netlify" }) };
     }
@@ -29,7 +27,7 @@ exports.handler = async (event) => {
     });
     const result = await res.json();
     if (!result.success || !result.data) {
-      await logSecurityEvent(supabase, "WARN", "SLIP_INVALID", ip, `User ${user.id} submitted invalid slip`);
+      await logSecurityEvent("WARN", "SLIP_INVALID", ip, `User ${user.id} submitted invalid slip`);
       return { statusCode: 400, headers, body: JSON.stringify({ error: result.message || "สลิปไม่ถูกต้อง" }) };
     }
 
@@ -40,18 +38,17 @@ exports.handler = async (event) => {
       return { statusCode: 400, headers, body: JSON.stringify({ error: "ไม่พบยอดเงินหรือเลขที่อ้างอิงในสลิป" }) };
     }
 
-    // Check anti-replay duplicate slip
-    const { data: dup } = await supabase.from("used_slips").select("trans_ref").eq("trans_ref", transRef).maybeSingle();
-    if (dup) {
-      await logSecurityEvent(supabase, "HIGH", "SLIP_REPLAY_ATTEMPT", ip, `Duplicate slip ${transRef} by ${user.id}`);
+    const { data: dup } = await sbFetch(`used_slips?trans_ref=eq.${encodeURIComponent(transRef)}&limit=1`);
+    if (dup && dup.length > 0) {
+      await logSecurityEvent("HIGH", "SLIP_REPLAY_ATTEMPT", ip, `Duplicate slip ${transRef} by ${user.id}`);
       return { statusCode: 400, headers, body: JSON.stringify({ error: "สลิปนี้ถูกใช้งานไปแล้ว (ตรวจพบการส่งซ้ำ)" }) };
     }
 
-    await supabase.from("used_slips").insert({ trans_ref: transRef, user_id: user.id, amount });
-    const { data: uRow } = await supabase.from("users").select("balance").eq("id", user.id).single();
-    const newBal = Number(uRow.balance) + amount;
-    await supabase.from("users").update({ balance: newBal }).eq("id", user.id);
-    await supabase.from("topups").insert({ topup_code: `TOP-${Date.now()}`, user_id: user.id, channel: "SLIP CHECK", amount, ref: transRef });
+    await sbFetch("used_slips", { method: "POST", body: { trans_ref: transRef, user_id: user.id, amount } });
+    const { data: uRows } = await sbFetch(`users?id=eq.${encodeURIComponent(user.id)}&select=balance&limit=1`);
+    const newBal = Number(uRows?.[0]?.balance || 0) + amount;
+    await sbFetch(`users?id=eq.${encodeURIComponent(user.id)}`, { method: "PATCH", body: { balance: newBal } });
+    await sbFetch("topups", { method: "POST", body: { topup_code: `TOP-${Date.now()}`, user_id: user.id, channel: "SLIP CHECK", amount, ref: transRef, status: "สำเร็จ" } });
 
     return { statusCode: 200, headers, body: JSON.stringify({ ok: true, amount, newBalance: newBal, transRef }) };
   } catch (err) {

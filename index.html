@@ -1129,10 +1129,47 @@
       renderBuyModal();
     }
 
-    function confirmPurchase() {
+    async function confirmPurchase() {
       const p = state.products.find(x => x.id === buyState.productId);
       const user = getCurrentUser();
       if (!p || !user || p.stock.length < buyState.qty) return;
+
+      if (cloudOnline) {
+        const jwt = localStorage.getItem("gamehub_jwt");
+        if (jwt) {
+          try {
+            const res = await fetch("/.netlify/functions/buy-product", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}` },
+              body: JSON.stringify({
+                productId: p.id,
+                qty: buyState.qty,
+                couponCode: buyState.appliedCoupon ? buyState.appliedCoupon.code : ""
+              })
+            });
+            const data = await res.json();
+            if (!res.ok) { showToast(data.error || "สั่งซื้อไม่สำเร็จ", "error"); return; }
+            user.balance = Number(data.newBalance);
+            p.stock.splice(0, buyState.qty);
+            const now = nowFormatted();
+            const order = { id: data.orderCode, userId: user.id, username: user.username, productId: p.id, productName: p.name, qty: buyState.qty, total: data.total, items: data.items, dateISO: todayISO(), createdAt: now };
+            state.orders.unshift(order);
+            saveState(); renderApp();
+            openModal(`
+              <div class="p-6 text-center space-y-4">
+                <div class="w-14 h-14 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto"><i data-lucide="check-circle-2" class="w-8 h-8"></i></div>
+                <div><h3 class="text-lg font-bold text-gray-900">สั่งซื้อสำเร็จ!</h3><p class="text-xs text-gray-500 mt-1">คำสั่งซื้อ ${order.id}</p></div>
+                <div class="bg-gray-900 text-emerald-400 rounded-xl p-4 text-left font-mono text-xs space-y-2 max-h-48 overflow-y-auto">${order.items.map(it => `<div class="break-all">${escapeHtml(it)}</div>`).join("")}</div>
+                <div class="flex gap-2">
+                  <button type="button" onclick="copyText('${escapeHtml(order.items.join("\n"))}')" class="flex-1 py-2.5 rounded-xl border border-gray-300 text-sm font-semibold hover:bg-gray-50">คัดลอกรหัส</button>
+                  <button type="button" onclick="closeModal(); navigate('history')" class="flex-1 py-2.5 rounded-xl btn-primary text-sm font-semibold">ดูประวัติการซื้อ</button>
+                </div>
+              </div>
+            `);
+            return;
+          } catch {}
+        }
+      }
 
       const subtotal = p.price * buyState.qty;
       let discountAmt = 0;
@@ -1968,7 +2005,7 @@
             <i data-lucide="clock" class="w-4 h-4 shrink-0"></i>
             <span>${cloudOnline
               ? "🟢 เชื่อมต่อฐานข้อมูลกลาง Supabase สำเร็จ (ข้อมูลซิงค์ตรงกันทุกเบราว์เซอร์และทุกเครื่อง)"
-              : "🟡 โหมดออฟไลน์ / Preview (หากขึ้น Netlify แล้วไม่ขึ้นสีเขียว ให้ตรวจสอบ SUPABASE_URL และ SUPABASE_SERVICE_ROLE_KEY ใน Environment Variables)"
+              : "🟡 โหมดออฟไลน์ (" + escapeHtml(cloudError || "กำลังตรวจสอบการเชื่อมต่อ...") + ")"
             }</span>
           </div>
 
@@ -2156,6 +2193,7 @@
           <label class="flex items-center gap-2"><input id="wh-buy" type="checkbox" ${w.notifyPurchase ? "checked" : ""} /> แจ้งเตือนเมื่อมีการซื้อสินค้า</label>
           <label class="flex items-center gap-2"><input id="wh-top" type="checkbox" ${w.notifyTopup ? "checked" : ""} /> แจ้งเตือนเมื่อมีการเติมเงิน</label>
           <button type="button" onclick="state.settings.webhook={url:document.getElementById('wh-url').value,notifyPurchase:document.getElementById('wh-buy').checked,notifyTopup:document.getElementById('wh-top').checked}; saveState(); showToast('บันทึก Webhook แล้ว!')" class="px-5 py-2.5 rounded-xl btn-primary font-semibold">บันทึก Webhook</button>
+          <button type="button" onclick="testDiscordWebhook()" class="px-5 py-2.5 rounded-xl border border-gray-300 font-semibold hover:bg-gray-50 ml-2">ทดสอบส่งแจ้งเตือน</button>
         </div>
       `;
     }
@@ -2290,6 +2328,7 @@
                 </div>
               </div>
               <div class="flex items-center gap-2">
+                <button type="button" onclick="openEditProductModal('${p.id}')" class="px-3 py-1.5 rounded-lg border border-gray-300 text-xs font-semibold hover:bg-gray-50">แก้ไข</button>
                 <button type="button" onclick="openStockModal('${p.id}')" class="px-3 py-1.5 rounded-lg border border-gray-300 text-xs font-semibold hover:bg-gray-50">เติมสต็อก (${p.stock.length})</button>
                 <button type="button" onclick="deleteProduct('${p.id}')" class="text-red-500 hover:bg-red-50 p-2 rounded-lg"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
               </div>
@@ -2698,7 +2737,7 @@
 
     function renderAdminOrders() {
       return `
-        <h1 class="text-xl font-bold text-gray-900 mb-5">ประวัติการซื้อทั้งหมด (${state.orders.length})</h1>
+        <div class="flex items-center justify-between mb-5"><h1 class="text-xl font-bold text-gray-900">ประวัติการซื้อทั้งหมด (${state.orders.length})</h1><button type="button" onclick="exportOrdersCSV()" class="px-4 py-2 rounded-xl border border-gray-300 text-xs font-semibold hover:bg-gray-50">⬇ ส่งออก CSV</button></div>
         <div class="bg-white rounded-2xl border border-gray-200 overflow-x-auto">
           <table class="w-full text-xs text-left">
             <thead class="bg-sky-50 text-gray-700"><tr><th class="px-4 py-3">รหัส</th><th class="px-4 py-3">ผู้ซื้อ</th><th class="px-4 py-3">สินค้า</th><th class="px-4 py-3">จำนวน</th><th class="px-4 py-3">ยอดรวม</th><th class="px-4 py-3">เวลา</th></tr></thead>
@@ -3793,6 +3832,7 @@
     }
 
     let cloudOnline = false;
+    let cloudError = "";
     let cloudUsersCount = 0;
 
     async function pushAdminStoreToCloud() {
@@ -3830,6 +3870,7 @@
         if (pubRes.ok) {
           const pub = await pubRes.json();
           if (pub.online) {
+            cloudError = "";
             cloudOnline = true;
             cloudUsersCount = pub.usersCount || 0;
             if (pub.store) {
@@ -3842,7 +3883,13 @@
               state.gachaRewards = pub.store.gachaRewards || state.gachaRewards;
             }
             renderApp();
+          } else if (pub.error) {
+            cloudError = pub.error;
+            renderApp();
           }
+        } else {
+          cloudError = "HTTP " + pubRes.status;
+          renderApp();
         }
 
         // 2. Restore logged-in session from Supabase JWT
@@ -3899,6 +3946,60 @@
           body: JSON.stringify({ action: "update_user", targetId, updates })
         });
       } catch {}
+    }
+
+
+    function openEditProductModal(pid) {
+      const p = state.products.find(x => x.id === pid);
+      if (!p) return;
+      openModal(`
+        <div class="p-5 border-b border-gray-100 flex justify-between items-center"><h3 class="font-bold">แก้ไขสินค้า</h3><button type="button" onclick="closeModal()"><i data-lucide="x" class="w-5 h-5"></i></button></div>
+        <div class="p-5 space-y-3 text-sm">
+          <input id="ep-name" type="text" value="${escapeHtml(p.name)}" class="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs" />
+          <input id="ep-price" type="number" value="${p.price}" class="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs" />
+          <input id="ep-img" type="text" value="${escapeHtml(p.image)}" class="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs" />
+          <textarea id="ep-desc" rows="3" class="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs">${escapeHtml(p.desc)}</textarea>
+          <button type="button" onclick="saveEditProduct('${p.id}')" class="w-full py-2.5 rounded-xl btn-primary font-semibold text-xs">บันทึกการแก้ไข</button>
+        </div>
+      `);
+    }
+
+    function saveEditProduct(pid) {
+      const p = state.products.find(x => x.id === pid);
+      if (!p) return;
+      p.name = document.getElementById("ep-name").value.trim() || p.name;
+      p.price = Math.max(1, Number(document.getElementById("ep-price").value) || p.price);
+      p.image = document.getElementById("ep-img").value.trim() || p.image;
+      p.desc = document.getElementById("ep-desc").value.trim();
+      saveState(); closeModal(); renderApp(); showToast("บันทึกข้อมูลสินค้าแล้ว!");
+    }
+
+    function exportOrdersCSV() {
+      const rows = [["OrderID", "Username", "Product", "Qty", "Total", "Date"]];
+      state.orders.forEach(o => rows.push([o.id, o.username, `"${String(o.productName).replace(/"/g, '""')}"`, o.qty, o.total, o.createdAt]));
+      const csv = rows.map(r => r.join(",")).join("\n");
+      const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = `orders-${todayISO()}.csv`; a.click();
+      URL.revokeObjectURL(url);
+      showToast("ดาวน์โหลดไฟล์ CSV แล้ว!");
+    }
+
+    async function testDiscordWebhook() {
+      const url = (document.getElementById("wh-url")?.value || state.settings.webhook?.url || "").trim();
+      if (!url) { showToast("กรุณาใส่ Discord Webhook URL ก่อน", "error"); return; }
+      try {
+        const r = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ embeds: [{ title: "✅ ทดสอบการเชื่อมต่อ Webhook สำเร็จ", description: `ร้าน: ${state.settings.storeName}`, color: 3066993 }] })
+        });
+        if (r.ok) showToast("ส่งแจ้งเตือนเข้า Discord สำเร็จ!");
+        else showToast("ส่งไม่สำเร็จ กรุณาเช็ค URL", "error");
+      } catch {
+        showToast("ส่งไม่สำเร็จ กรุณาเช็ค URL", "error");
+      }
     }
 
     // Boot

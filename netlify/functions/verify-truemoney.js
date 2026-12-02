@@ -1,4 +1,4 @@
-const { getClientIp, checkRateLimit, corsHeaders, getSupabaseAdmin, verifyJWT, logSecurityEvent } = require("./_security");
+const { getClientIp, checkRateLimit, corsHeaders, sbFetch, verifyJWT, logSecurityEvent } = require("./_security");
 
 exports.handler = async (event) => {
   const headers = corsHeaders(event);
@@ -12,17 +12,14 @@ exports.handler = async (event) => {
 
   try {
     const user = verifyJWT(event);
-    const supabase = getSupabaseAdmin();
     const { voucherUrl } = JSON.parse(event.body || "{}");
     const match = String(voucherUrl || "").match(/v=([a-zA-Z0-9]{18,40})/);
-    if (!match) {
-      return { statusCode: 400, headers, body: JSON.stringify({ error: "รูปแบบลิงก์ซองอั่งเปาไม่ถูกต้อง" }) };
-    }
+    if (!match) return { statusCode: 400, headers, body: JSON.stringify({ error: "รูปแบบลิงก์ซองอั่งเปาไม่ถูกต้อง" }) };
     const voucherHash = match[1];
 
-    const { data: dup } = await supabase.from("used_vouchers").select("voucher_hash").eq("voucher_hash", voucherHash).maybeSingle();
-    if (dup) {
-      await logSecurityEvent(supabase, "HIGH", "VOUCHER_REPLAY", ip, `Duplicate voucher ${voucherHash} by ${user.id}`);
+    const { data: dup } = await sbFetch(`used_vouchers?voucher_hash=eq.${encodeURIComponent(voucherHash)}&limit=1`);
+    if (dup && dup.length > 0) {
+      await logSecurityEvent("HIGH", "VOUCHER_REPLAY", ip, `Duplicate voucher ${voucherHash} by ${user.id}`);
       return { statusCode: 400, headers, body: JSON.stringify({ error: "ซองอั่งเปานี้ถูกใช้งานไปแล้ว" }) };
     }
 
@@ -41,11 +38,11 @@ exports.handler = async (event) => {
       return { statusCode: 400, headers, body: JSON.stringify({ error: data.message || "ไม่สามารถรับเงินจากซองนี้ได้" }) };
     }
 
-    await supabase.from("used_vouchers").insert({ voucher_hash: voucherHash, user_id: user.id, amount });
-    const { data: uRow } = await supabase.from("users").select("balance").eq("id", user.id).single();
-    const newBal = Number(uRow.balance) + amount;
-    await supabase.from("users").update({ balance: newBal }).eq("id", user.id);
-    await supabase.from("topups").insert({ topup_code: `TOP-${Date.now()}`, user_id: user.id, channel: "TrueMoney อั่งเปา", amount, ref: voucherHash });
+    await sbFetch("used_vouchers", { method: "POST", body: { voucher_hash: voucherHash, user_id: user.id, amount } });
+    const { data: uRows } = await sbFetch(`users?id=eq.${encodeURIComponent(user.id)}&select=balance&limit=1`);
+    const newBal = Number(uRows?.[0]?.balance || 0) + amount;
+    await sbFetch(`users?id=eq.${encodeURIComponent(user.id)}`, { method: "PATCH", body: { balance: newBal } });
+    await sbFetch("topups", { method: "POST", body: { topup_code: `TOP-${Date.now()}`, user_id: user.id, channel: "TrueMoney อั่งเปา", amount, ref: voucherHash, status: "สำเร็จ" } });
 
     return { statusCode: 200, headers, body: JSON.stringify({ ok: true, amount, newBalance: newBal }) };
   } catch (err) {

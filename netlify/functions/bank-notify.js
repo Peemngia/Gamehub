@@ -1,5 +1,4 @@
-// 100% Free Auto-Approve Webhook for Android MacroDroid/Tasker Bank Notification Forwarding
-const { corsHeaders, getSupabaseAdmin } = require("./_security");
+const { corsHeaders, sbFetch } = require("./_security");
 
 exports.handler = async (event) => {
   const headers = corsHeaders(event);
@@ -12,21 +11,14 @@ exports.handler = async (event) => {
     const amt = Number(amount);
     if (!amt || amt <= 0) return { statusCode: 400, headers, body: JSON.stringify({ error: "Invalid amount" }) };
 
-    const supabase = getSupabaseAdmin();
-    const { data: pending } = await supabase
-      .from("topups")
-      .select("*")
-      .eq("status", "รอตรวจสอบ")
-      .eq("amount", amt)
-      .order("created_at", { ascending: true })
-      .limit(1)
-      .maybeSingle();
-
+    const { data: pendingRows } = await sbFetch(`topups?status=eq.${encodeURIComponent("รอตรวจสอบ")}&amount=eq.${amt}&order=created_at.asc&limit=1`);
+    const pending = pendingRows?.[0];
     if (!pending) return { statusCode: 200, headers, body: JSON.stringify({ matched: false }) };
 
-    const { data: uRow } = await supabase.from("users").select("balance").eq("id", pending.user_id).single();
-    await supabase.from("users").update({ balance: Number(uRow.balance) + amt }).eq("id", pending.user_id);
-    await supabase.from("topups").update({ status: "สำเร็จ" }).eq("id", pending.id);
+    const { data: uRows } = await sbFetch(`users?id=eq.${encodeURIComponent(pending.user_id)}&select=balance&limit=1`);
+    const newBal = Number(uRows?.[0]?.balance || 0) + amt;
+    await sbFetch(`users?id=eq.${encodeURIComponent(pending.user_id)}`, { method: "PATCH", body: { balance: newBal } });
+    await sbFetch(`topups?id=eq.${pending.id}`, { method: "PATCH", body: { status: "สำเร็จ" } });
 
     return { statusCode: 200, headers, body: JSON.stringify({ matched: true, topupId: pending.id, amount: amt }) };
   } catch (err) {

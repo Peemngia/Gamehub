@@ -66,7 +66,8 @@ function verifyJWT(event) {
 
 // Lightweight Supabase REST helper (works with both sb_secret_* and legacy service_role JWTs!)
 async function sbFetch(path, options = {}) {
-  const url = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
+  let url = (process.env.SUPABASE_URL || "").trim().replace(/\/$/, "");
+  if (url && !url.startsWith("http")) url = "https://" + url;
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
   if (!url || !key) throw new Error("ยังไม่ได้ตั้งค่า SUPABASE_URL หรือ SUPABASE_SERVICE_ROLE_KEY ใน Netlify");
 
@@ -74,7 +75,7 @@ async function sbFetch(path, options = {}) {
     method: options.method || "GET",
     headers: {
       apikey: key,
-      Authorization: `Bearer ${key}`,
+      ...(key.startsWith("eyJ") ? { Authorization: `Bearer ${key}` } : {}),
       "Content-Type": "application/json",
       Prefer: options.prefer || "return=representation",
       ...(options.headers || {})
