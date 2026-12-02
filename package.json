@@ -1,0 +1,8 @@
+{
+  "name": "gamehub-netlify-ai",
+  "version": "1.0.0",
+  "description": "GAMEHUB Storefront + Multi-AI Admin Manager for Netlify & GitHub",
+  "scripts": {
+    "dev": "npx netlify-cli dev"
+  }
+}
